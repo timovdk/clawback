@@ -32,7 +32,7 @@ platform/line/direction, and those rarely change between weeks).
 | Path | What |
 |---|---|
 | `cache/gtfs-nl.zip` | the downloaded national timetable (~165 MB) |
-| `current/uov.json`, `current/times.json` | the data that's published now (~5 MB) |
+| `current/uov.json`, `current/times.json` | the data that's published now (~5–9 MB; more around a timetable change) |
 | `new/` | a build being checked (removed afterwards) |
 | `state.json` | when it last tried, and which build is in the bucket |
 

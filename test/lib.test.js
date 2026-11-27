@@ -88,8 +88,7 @@ test('form URL matches the verified prefill format', () => {
 test('stops: data, nearest and search', () => {
   assert.ok(vaartscheC, 'Vaartsche Rijn C exists');
   assert.equal(stopLabel(vaartscheC), 'Utrecht, Station Vaartsche Rijn (perron C)');
-  const lines = vaartscheC.lines.map(([rid]) => data.routes[rid].line);
-  assert.ok(lines.includes('8') && lines.includes('29'));
+  assert.ok(vaartscheC.lines.length > 0 && vaartscheC.lines.every(([rid]) => data.routes[rid]));
 
   const near = nearestStops(data.stops, vaartscheC.lat, vaartscheC.lon);
   assert.equal(near[0].stop.id, vaartscheC.id);
@@ -115,23 +114,27 @@ test('CSV export escapes properly', () => {
   assert.ok(row.includes('"Regel een\n\nRegel <twee> & ""drie"""'));
 });
 
+// These tests also run on every fresh weekly build (nas/clawback_data.py), so they check how the
+// data is put together, not which lines run this week: a diversion or a new timetable must not
+// block an update.
 test('stop groups merge platforms and give line -> directions', () => {
   const groups = groupStops(data);
   assert.ok(groups.length < data.stops.length);
   const g = groups.find((x) => x.town === 'Utrecht' && x.name === 'Station Vaartsche Rijn');
-  assert.equal(g.platforms.length, 4);
+  assert.ok(g.platforms.length >= 2, 'the platforms of one station are one stop');
   assert.equal(stopLabel(g), 'Utrecht, Station Vaartsche Rijn');
-  assert.deepEqual(g.lines.map((l) => l.line).slice(0, 7), ['8', '9', '20', '21', '22', '29', '47']);
-  const l8 = g.lines.find((l) => l.line === '8');
-  assert.deepEqual(l8.headsigns.map((h) => h.headsign), ['Lunetten', 'Wilhelminapark']);
-  const lunetten = l8.headsigns.find((h) => h.headsign === 'Lunetten');
-  assert.equal(lunetten.stop.platform, 'D', 'direction tells us the platform');
-  assert.equal(stopLabel(slimStop(lunetten.stop)), 'Utrecht, Station Vaartsche Rijn (perron D)');
+  const lines = g.lines.map((l) => l.line);
+  for (const tram of ['20', '21', '22']) assert.ok(lines.includes(tram), `tram ${tram} stops here`);
+  const sorted = [...lines].sort((a, b) => a.length - b.length || a.localeCompare(b, 'nl'));
+  assert.deepEqual(lines, sorted, 'lines in number order');
 
-  // opposite sides of the road with the same name become one stop
-  const bonaire = groups.filter((x) => x.town === 'Amersfoort' && x.name === 'Bonairelaan');
-  assert.equal(bonaire.length, 1);
-  assert.equal(bonaire[0].platforms.length, 2);
+  // A direction knows its platform, and the complaint names it.
+  const both = g.lines.find((l) => l.headsigns.length >= 2);
+  assert.ok(both, 'some line here has two directions');
+  for (const h of both.headsigns) {
+    assert.ok(g.platforms.includes(h.stop));
+    if (h.stop.platform) assert.equal(stopLabel(slimStop(h.stop)), `Utrecht, Station Vaartsche Rijn (perron ${h.stop.platform})`);
+  }
 
   const near = nearestGroups(groups, g.lat, g.lon);
   assert.equal(near[0].group.key, g.key);
@@ -184,13 +187,13 @@ const sameWeekdayAfterData = (weeks = 0) => {
   return d;
 };
 
-test('departures: two before and the next one, for line 8 to Lunetten', () => {
+test('departures: two before and the next one, for a tram on a weekday afternoon', () => {
   const g = groupStops(data).find((x) => x.name === 'Station Vaartsche Rijn');
-  const l8 = g.lines.find((l) => l.line === '8');
-  const lunetten = l8.headsigns.find((h) => h.headsign === 'Lunetten');
-  const keys = departureKeys(g, lunetten.routeId, lunetten.dir);
+  const tram = g.lines.find((l) => l.line === '20');
+  const [h] = tram.headsigns;
+  const keys = departureKeys(g, h.routeId, h.dir);
   assert.ok(keys.length >= 1);
-  assert.ok(keys.every((k) => k.endsWith(`|${lunetten.routeId}|${lunetten.dir}`)));
+  assert.ok(keys.every((k) => k.endsWith(`|${h.routeId}|${h.dir}`)));
 
   const at = `${localDay(midWeek)}T14:00`;
   const { list, estimated } = departuresAround(times, keys, at);
@@ -266,10 +269,13 @@ test('loop lines: both directions to the same destination are listed separately,
       assert.equal(new Set(labels).size, labels.length, `${g.key} line ${l.line}: ${labels}`);
     }
   }
-  const helium = groups.find((g) => g.name === 'Heliumweg').lines.find((l) => l.line === '1');
-  assert.equal(helium.headsigns.length, 2);
-  assert.ok(helium.headsigns.every((h) => /^Centraal Station \(via .+\)$/.test(h.headsign)));
-  assert.notEqual(helium.headsigns[0].dir, helium.headsigns[1].dir);
+  // Some loop line has two directions that differ only in "via".
+  const loop = groups.flatMap((g) => g.lines).find((l) => {
+    const vias = l.headsigns.filter((h) => / \(via .+\)$/.test(h.headsign));
+    return vias.some((a) => vias.some((b) => a !== b && a.headsign.split(' (via')[0] === b.headsign.split(' (via')[0]
+      && (a.dir !== b.dir || a.routeId !== b.routeId)));
+  });
+  assert.ok(loop, 'a loop line is told apart by "via"');
 });
 
 test('platform codes are not part of stop names, so all platforms of a station form one stop', () => {

@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections import Counter, defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +63,13 @@ SAME_PLACE_METRES = 25
 # frequent one names the direction; others with at least this share of the trips get their own
 # row in the app. Every destination gets its own departure key, so the app can label each departure.
 OWN_ROW_SHARE = 0.10
+
+# Only service days in this window are used. Since late November 2026 the national feed covers a
+# whole year (both timetable years), which made times.json 15 MB and listed every diversion of the
+# year at its stops. The app needs recent and coming days: the weekly refresh keeps the window
+# current, and for later dates the app estimates from the same weekday (MAX_ESTIMATE_DAYS in js/lib.js).
+DAYS_BACK = 7
+DAYS_AHEAD = 42
 
 
 def download(cache: Path = CACHE) -> None:
@@ -169,12 +176,27 @@ def merge_place_names(stops) -> None:
                 s["name"] = name
 
 
-def build(cache: Path = CACHE) -> tuple[dict, dict]:
-    """(stops and lines, departure times) from the cached feed. Both carry the same "build" id."""
+def date_window(today: date) -> tuple[str, str]:
+    """First and last service date (YYYYMMDD) that a build made on `today` uses."""
+    return ((today - timedelta(days=DAYS_BACK)).strftime("%Y%m%d"),
+            (today + timedelta(days=DAYS_AHEAD)).strftime("%Y%m%d"))
+
+
+def build(cache: Path = CACHE, today: date | None = None) -> tuple[dict, dict]:
+    """(stops and lines, departure times) from the cached feed, for the service days around `today`
+    (see DAYS_BACK, DAYS_AHEAD). Both carry the same "build" id."""
+    first, last = date_window(today or date.today())
     with zipfile.ZipFile(cache) as zf:
         feed = next(rows(zf, "feed_info.txt"))
 
         routes = {r["route_id"]: r for r in rows(zf, "routes.txt")}
+
+        # service_id -> its dates in the window. Trips without any are left out altogether, so the
+        # lines and destinations at a stop are the ones of these weeks.
+        service_dates: dict[str, set] = defaultdict(set)
+        for r in rows(zf, "calendar_dates.txt"):
+            if r["exception_type"] == "1" and first <= r["date"] <= last:
+                service_dates[r["service_id"]].add(r["date"])
 
         trips = {}  # trip_id -> (route_id, headsign, direction_id, service_id)
         route_operator = {}  # route_id -> operator code
@@ -182,16 +204,13 @@ def build(cache: Path = CACHE) -> tuple[dict, dict]:
             route = routes.get(t["route_id"])
             if route is None or not is_uov_trip(route["agency_id"], t["realtime_trip_id"]):
                 continue
+            if t["service_id"] not in service_dates:
+                continue
             op = t["realtime_trip_id"].split(":", 1)[0]
             trips[t["trip_id"]] = (t["route_id"], t["trip_headsign"], t["direction_id"], t["service_id"])
             route_operator[t["route_id"]] = op
         used_routes = route_operator.keys()
-        print(f"{len(used_routes)} routes, {len(trips)} trips")
-
-        service_dates: dict[str, set] = defaultdict(set)
-        for r in rows(zf, "calendar_dates.txt"):
-            if r["exception_type"] == "1":
-                service_dates[r["service_id"]].add(r["date"])
+        print(f"{len(used_routes)} routes, {len(trips)} trips with service days {first}–{last}")
 
         # stop_id -> {(route_id, direction_id)}; only stops where you can board.
         serves: dict[str, set] = defaultdict(set)
@@ -443,6 +462,8 @@ def main() -> int:
     ap.add_argument("--offline", action="store_true", help="don't download, use the cached zip")
     ap.add_argument("--out-dir", type=Path, default=OUT.parent, help="where to write uov.json and times.json (default: data/)")
     ap.add_argument("--cache", type=Path, default=CACHE, help="the downloaded GTFS zip (default: .cache/gtfs-nl.zip)")
+    ap.add_argument("--today", type=date.fromisoformat, default=None,
+                    help="build as if it were this day, YYYY-MM-DD (default: today)")
     args = ap.parse_args()
 
     if not args.offline:
@@ -451,8 +472,8 @@ def main() -> int:
         print(f"no cached feed at {args.cache}", file=sys.stderr)
         return 1
 
-    data, times = build(args.cache)
-    problems = check(data, times)
+    data, times = build(args.cache, args.today)
+    problems = check(data, times, today=args.today)
     uov, tim = write(data, times, args.out_dir)
     print(f"wrote {uov} ({uov.stat().st_size / 1e3:.0f} kB) and {tim} ({tim.stat().st_size / 1e6:.1f} MB): {summary(data, times)}")
     if problems:

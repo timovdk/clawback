@@ -1,6 +1,11 @@
 """Tests for the parts of scripts/build_data.py that decide which trips and stop names end up in the app."""
+import csv
+import io
 import sys
+import tempfile
 import unittest
+import zipfile
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
@@ -59,6 +64,59 @@ class StopNameTest(unittest.TestCase):
         ]
         bd.merge_place_names(stops)
         self.assertEqual([s['name'] for s in stops], ['Marconi (hoog)', 'Marconi (laag)', 'Kerkplein', 'Station'])
+
+
+def write_feed(path, tables):
+    """A minimal GTFS zip: {file name: [row dicts]}."""
+    with zipfile.ZipFile(path, 'w') as zf:
+        for name, rows in tables.items():
+            buf = io.StringIO()
+            w = csv.DictWriter(buf, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+            zf.writestr(name, buf.getvalue())
+
+
+class DateWindowTest(unittest.TestCase):
+    """The national feed can cover a whole year; a build only uses the weeks around today."""
+
+    def test_window(self):
+        self.assertEqual(bd.date_window(date(2026, 11, 27)), ('20261120', '20270108'))
+
+    def test_trips_outside_the_window_are_left_out(self):
+        route = {'route_id': '', 'agency_id': 'UOV', 'route_short_name': '', 'route_long_name': '',
+                 'route_type': '3', 'route_color': '', 'route_text_color': ''}
+        trip = {'route_id': '', 'service_id': '', 'trip_id': '', 'realtime_trip_id': '', 'trip_headsign': 'Eind',
+                'direction_id': '0'}
+        st = {'trip_id': '', 'stop_id': 'S1', 'departure_time': '', 'pickup_type': '0', 'stop_headsign': ''}
+        tables = {
+            'feed_info.txt': [{'feed_version': '1', 'feed_start_date': '20261125', 'feed_end_date': '20271211'}],
+            'routes.txt': [{**route, 'route_id': 'R1', 'route_short_name': '1'},
+                           {**route, 'route_id': 'R2', 'route_short_name': '2'}],
+            'trips.txt': [
+                {**trip, 'route_id': 'R1', 'service_id': 'now', 'trip_id': 'T1', 'realtime_trip_id': 'CXX:U001:1'},
+                {**trip, 'route_id': 'R1', 'service_id': 'later', 'trip_id': 'T2', 'realtime_trip_id': 'CXX:U001:2',
+                 'trip_headsign': 'Verder'},
+                {**trip, 'route_id': 'R2', 'service_id': 'later', 'trip_id': 'T3', 'realtime_trip_id': 'CXX:U002:1'},
+            ],
+            'calendar_dates.txt': [
+                {'service_id': 'now', 'date': '20261130', 'exception_type': '1'},
+                {'service_id': 'later', 'date': '20270601', 'exception_type': '1'},
+            ],
+            'stop_times.txt': [{**st, 'trip_id': 'T1', 'departure_time': '10:00:00'},
+                               {**st, 'trip_id': 'T2', 'departure_time': '11:00:00'},
+                               {**st, 'trip_id': 'T3', 'departure_time': '12:00:00'}],
+            'stops.txt': [{'stop_id': 'S1', 'stop_code': '', 'stop_name': 'Utrecht, Halte', 'stop_lat': '52.09',
+                           'stop_lon': '5.12', 'platform_code': '', 'stop_ifopt': 'NL:Q:1'}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / 'feed.zip'
+            write_feed(zip_path, tables)
+            data, times = bd.build(zip_path, date(2026, 11, 27))
+        self.assertEqual(list(data['routes']), ['R1'], 'line 2 only runs next year')
+        self.assertEqual(data['stops'][0]['lines'], [['R1', 'Eind', '0']], 'no destination from next year')
+        self.assertEqual(times['dates'], ['20261130'])
+        self.assertEqual(times['k']['NL:Q:1|R1|0']['p'], [[600]])
 
 
 if __name__ == '__main__':
